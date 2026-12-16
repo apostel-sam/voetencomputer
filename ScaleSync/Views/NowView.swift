@@ -62,6 +62,21 @@ struct NowView: View {
         measurements.first { isMine($0) && $0.fatPercent != nil && $0.weightKg > 0 }
     }
 
+    /// The usual weight before `m`: the median of the five readings before it.
+    private func usual(before m: ScaleMeasurement) -> Double? {
+        let earlier = mine.drop(while: { $0.key != m.key }).dropFirst().prefix(5).map(\.weightKg).sorted()
+        guard !earlier.isEmpty else { return nil }
+        let mid = earlier.count / 2
+        return earlier.count % 2 == 0 ? (earlier[mid - 1] + earlier[mid]) / 2 : earlier[mid]
+    }
+
+    /// The latest reading can't be this person's (the cat on the scale):
+    /// ask about it right under the number.
+    private func doubtful(_ m: ScaleMeasurement) -> Double? {
+        guard let usual = usual(before: m), !Readings.plausible(m.weightKg, usual: usual) else { return nil }
+        return usual
+    }
+
     /// The newest weigh-in from the last week that neither the scale nor the
     /// weight matching could assign to anyone.
     private var unassigned: ScaleMeasurement? {
@@ -190,6 +205,9 @@ struct NowView: View {
                         .padding(.top, Space.m)
                         .opacity(beat == .settled || isLocked ? 1 : 0)
                     }
+                    if let usual = doubtful(m) {
+                        doubtRow(m, usual: usual).padding(.top, Space.l)
+                    }
                     healthProblem(m)
                     if let comp = latestComposition, let c = Composition(comp) {
                         compositionLink(comp, c, latest: m)
@@ -245,8 +263,13 @@ struct NowView: View {
         .lineLimit(1)
         .minimumScaleFactor(0.6)
         .frame(height: 94, alignment: .bottomLeading)
+        // Tapping the number is how a reading is moved or deleted.
+        .contentShape(.rect)
+        .onTapGesture { whoFor = m }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Units.weightString(m.weightKg))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityHint("Move this reading to someone else, or delete it")
     }
 
     /// Silent when the reading is in Apple Health. A fresh reading gets a
@@ -287,6 +310,26 @@ struct NowView: View {
                     .foregroundStyle(.ink)
             }
             .contentShape(.rect)
+        }
+        .buttonStyle(PressStyle())
+    }
+
+    private func doubtRow(_ m: ScaleMeasurement, usual: Double) -> some View {
+        Button {
+            whoFor = m
+        } label: {
+            HStack(spacing: Space.m) {
+                FeetGlyph(dotted: true).frame(width: 30)
+                Text("That's a long way from your usual \(Units.weightString(usual)). Was it someone else?")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.ink)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.ink3)
+            }
+            .padding(.vertical, Space.m)
+            .overlay(alignment: .top) { Hairline() }
+            .overlay(alignment: .bottom) { Hairline() }
         }
         .buttonStyle(PressStyle())
     }
