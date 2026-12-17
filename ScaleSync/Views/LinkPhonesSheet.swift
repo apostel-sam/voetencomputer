@@ -34,6 +34,14 @@ struct LinkPhonesSheet: View {
                         Text("Type it on the other phone, in Household › Other phones. Keep both apps open until the first exchange is through; after that it happens by itself.")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.ink2)
+                        Text(status)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.ink)
+                            .padding(.top, Space.m)
+                        Button(peers.activity == .idle ? "Exchange now" : "Exchanging…") { peers.exchangeNow() }
+                            .buttonStyle(CrayonButtonStyle())
+                            .disabled(peers.activity != .idle)
+                            .padding(.top, Space.m)
                     } else {
                         Button("Start a household on this phone") { peers.createHousehold() }
                             .buttonStyle(CrayonButtonStyle())
@@ -93,6 +101,18 @@ struct LinkPhonesSheet: View {
                 Text("Readings already on this phone stay. The other phones keep the code.")
             }
         }
+    }
+
+    /// Whether the phones have actually talked, in so many words.
+    private var status: String {
+        switch peers.activity {
+        case .looking: return "Looking for the other phone…"
+        case .exchanging: return "Exchanging readings…"
+        case .idle: break
+        }
+        if let problem = peers.problem { return problem }
+        guard let date = peers.lastExchange else { return "The phones haven't exchanged anything yet." }
+        return "Last exchanged \(date.formatted(date: .abbreviated, time: .shortened))."
     }
 
     private func join() {

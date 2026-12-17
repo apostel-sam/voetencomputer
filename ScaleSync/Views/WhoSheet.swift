@@ -6,6 +6,10 @@
 //  could place. Each person is a pair of feet drawn to size; a visitor can be
 //  kept as a guest, who never goes to Apple Health.
 //
+//  The same sheet corrects a reading that landed on the wrong person ("Whose
+//  was this?"): move it to someone else, or delete it. Either decision is
+//  remembered, so the scale's re-sends and the other phones follow it.
+//
 
 import SwiftUI
 import SwiftData
@@ -23,7 +27,19 @@ struct WhoSheet: View {
     private var measurements: [ScaleMeasurement]
 
     private enum Choice: Hashable { case slot(Int), guest }
-    @State private var choice: Choice = .guest
+    @State private var choice: Choice
+
+    init(measurement: ScaleMeasurement) {
+        self.measurement = measurement
+        _choice = State(initialValue: measurement.userId > 0 ? .slot(measurement.userId) : .guest)
+    }
+
+    /// The reading is already someone's; this is a correction.
+    private var isAssigned: Bool { measurement.userId > 0 }
+
+    private var currentName: String {
+        UserProfiles.displayName(slot: measurement.userId, json: userNamesJSON)
+    }
     @State private var guestName = ""
     @State private var confirmDelete = false
     @FocusState private var nameFocused: Bool
@@ -34,6 +50,7 @@ struct WhoSheet: View {
         let named = Set(UserProfiles.decode(userNamesJSON).keys)
         let withHistory = Set(measurements.lazy.filter { $0.userId > 0 }.map(\.userId))
         let slots = named.union(withHistory).union(myUserSlot > 0 ? [myUserSlot] : [])
+            .union(isAssigned ? [measurement.userId] : [])
             .filter { $0 > 0 }
             .sorted { ($0 == myUserSlot ? 0 : $0) < ($1 == myUserSlot ? 0 : $1) }
         return slots.map { slot in
@@ -50,11 +67,11 @@ struct WhoSheet: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .bottom) {
-                        Text("Who was that?").font(.screenTitle).tracking(-0.6)
+                        Text(isAssigned ? "Whose was this?" : "Who was that?").font(.screenTitle).tracking(-0.6)
                         Spacer()
                         FeetGlyph(dotted: true).frame(width: feetSize(measurement.weightKg) + 8)
                     }
-                    Text("Someone weighed \(Units.weightString(measurement.weightKg).replacingOccurrences(of: " ", with: "\u{00A0}")) \(Say.dayReference(measurement.date, relativeTo: .now)) at \(measurement.date.formatted(date: .omitted, time: .shortened)). The scale didn't know them, and nobody here is within \(Int(ProfileMatcher.toleranceKg))\u{00A0}kg.")
+                    Text(explanation)
                         .font(.body)
                         .foregroundStyle(.ink2)
                         .padding(.top, Space.s)
@@ -96,8 +113,9 @@ struct WhoSheet: View {
                     VStack(spacing: 6) {
                         Button(primaryTitle) { save() }
                             .buttonStyle(CrayonButtonStyle())
-                            .disabled(choice == .guest && guestName.trimmingCharacters(in: .whitespaces).isEmpty)
-                        Button("Not one of us") { confirmDelete = true }
+                            .disabled(choice == .guest && guestName.trimmingCharacters(in: .whitespaces).isEmpty
+                                      || choice == .slot(measurement.userId))
+                        Button(isAssigned ? "Delete this reading" : "Not one of us") { confirmDelete = true }
                             .font(.system(.body, design: .rounded, weight: .semibold))
                             .foregroundStyle(.ink)
                             .frame(minHeight: 44)
@@ -113,12 +131,11 @@ struct WhoSheet: View {
             .background(Color.raised)
             .confirmationDialog("Delete this weigh-in?", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("Delete \(Units.weightString(measurement.weightKg))", role: .destructive) {
-                    context.delete(measurement)
-                    try? context.save()
+                    Readings.delete(measurement, context: context, health: health)
                     dismiss()
                 }
             } message: {
-                Text("It was nobody in this household. It hasn't gone to Apple Health.")
+                Text("It goes from this phone, from Apple Health and from the household's other phones. When the scale sends it again, it's ignored.")
             }
         }
         .presentationDetents([.large])
@@ -127,11 +144,25 @@ struct WhoSheet: View {
         .sensoryFeedback(.selection, trigger: choice)
     }
 
+    private var explanation: String {
+        let weight = Units.weightString(measurement.weightKg).replacingOccurrences(of: " ", with: "\u{00A0}")
+        let when = "\(Say.dayReference(measurement.date, relativeTo: .now)) at \(measurement.date.formatted(date: .omitted, time: .shortened))"
+        if isAssigned {
+            return "\(weight) \(when) is under \(currentName). If it was someone else, pick who; if it was nobody in the household, delete it."
+        }
+        return "Someone weighed \(weight) \(when). The scale didn't know them, and nobody here is within \(Int(ProfileMatcher.toleranceKg))\u{00A0}kg."
+    }
+
     private var primaryTitle: String {
         switch choice {
+        case .slot(let slot) where isAssigned:
+            return slot == measurement.userId
+                ? "It was \(currentName)"
+                : "Move to \(UserProfiles.displayName(slot: slot, json: userNamesJSON))"
         case .slot(let slot): return "This was \(UserProfiles.displayName(slot: slot, json: userNamesJSON))"
         case .guest:
             let name = guestName.trimmingCharacters(in: .whitespaces)
+            if isAssigned { return name.isEmpty ? "Move to a guest" : "Move to \(name) (guest)" }
             return name.isEmpty ? "Keep as a guest" : "Keep as \(name) (guest)"
         }
     }
@@ -174,21 +205,10 @@ struct WhoSheet: View {
         dismiss()
     }
 
-    /// Move a weigh-in to a profile. The key encodes the profile, so it changes
-    /// too; if that profile already has this weigh-in, the duplicate goes.
+    /// Move a weigh-in to a profile, and remember it: the scale re-sends it
+    /// and the other phones pass it on.
     private func assign(to slot: Int) {
-        let newKey = ScaleMeasurement.makeKey(date: measurement.date, userId: slot)
-        let existing = try? context.fetch(FetchDescriptor<ScaleMeasurement>(
-            predicate: #Predicate { $0.key == newKey })).first
-        if existing != nil {
-            context.delete(measurement)
-        } else {
-            measurement.userId = slot
-            measurement.key = newKey
-            measurement.healthSynced = false
-        }
-        try? context.save()
-        health.pushUnsynced(container: context.container)
+        Readings.move(measurement, to: slot, context: context, health: health)
     }
 }
 

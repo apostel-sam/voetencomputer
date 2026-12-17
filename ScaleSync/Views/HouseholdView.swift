@@ -306,6 +306,16 @@ struct HouseholdView: View {
                     detail: phonesDetail, chevron: true, tint: !peers.isLinked)
             }
             .buttonStyle(PressStyle())
+            if peers.isLinked {
+                Button { peers.exchangeNow() } label: {
+                    row(leading: nil,
+                        title: peers.activity == .idle ? "Exchange now" : "Exchanging…",
+                        detail: "Open the app on the other phone too, and keep them close",
+                        chevron: false, tint: true)
+                }
+                .buttonStyle(PressStyle())
+                .disabled(peers.activity != .idle)
+            }
             Hairline()
         }
     }
@@ -314,13 +324,22 @@ struct HouseholdView: View {
         guard peers.isLinked else {
             return "When the scale talks to the wrong phone, that phone passes the reading on over Bluetooth"
         }
+        switch peers.activity {
+        case .looking: return "Looking for the other phone…"
+        case .exchanging: return "Exchanging readings with the other phone…"
+        case .idle: break
+        }
+        if let problem = peers.problem { return problem }
         guard let date = peers.lastExchange else {
             return "Nothing exchanged yet. Open the app on both phones, near each other"
         }
         let when = Calendar.current.isDateInToday(date)
             ? date.formatted(date: .omitted, time: .shortened)
             : Say.dayReference(date, relativeTo: .now)
-        return "Last exchanged \(when)"
+        let brought = peers.lastReceived == 0
+            ? "nothing new for this phone"
+            : "\(peers.lastReceived) reading\(peers.lastReceived == 1 ? "" : "s") came over"
+        return "Last exchanged \(when): \(brought)"
     }
 
     // MARK: Health
@@ -490,7 +509,8 @@ struct HouseholdView: View {
 }
 
 /// One person: their name, which scale profile they are, whether this phone
-/// is theirs. Guests can be removed with their readings.
+/// is theirs, and their readings, each of which can be moved to someone else
+/// or deleted. Guests can be removed with their readings.
 struct PersonView: View {
     let slot: Int
 
@@ -499,8 +519,22 @@ struct PersonView: View {
     @Environment(\.dismiss) private var dismiss
     @AppStorage("myUserSlot") private var myUserSlot = 0
     @AppStorage(UserProfiles.defaultsKey) private var userNamesJSON = "{}"
+    @AppStorage(Household.showEveryoneKey) private var showEveryone = false
+    @Query(sort: \ScaleMeasurement.date, order: .reverse)
+    private var measurements: [ScaleMeasurement]
     @State private var name = ""
     @State private var confirmRemove = false
+    @State private var showAllReadings = false
+    @State private var correcting: ScaleMeasurement?
+
+    private var readings: [ScaleMeasurement] {
+        measurements.filter { $0.userId == slot && $0.weightKg > 0 }
+    }
+
+    /// Someone else's numbers only show with the Household switch on.
+    private var numbersVisible: Bool {
+        slot == myUserSlot || Household.isGuest(slot) || showEveryone
+    }
 
     var body: some View {
         ScrollView {
@@ -548,11 +582,19 @@ struct PersonView: View {
                     Hairline()
                 }
                 .padding(.top, Space.xl)
+
+                if numbersVisible && !readings.isEmpty {
+                    readingsSection.padding(.top, Space.l)
+                }
             }
             .padding(.horizontal, Space.margin)
+            .padding(.bottom, Space.rest)
         }
         .background(Color.ground)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $correcting) { m in
+            WhoSheet(measurement: m)
+        }
         .onAppear { name = UserProfiles.decode(userNamesJSON)[slot] ?? "" }
         .onChange(of: name) {
             var names = UserProfiles.decode(userNamesJSON)
@@ -563,6 +605,51 @@ struct PersonView: View {
             Button("Remove", role: .destructive) { removeGuest() }
         } message: {
             Text("Their readings are deleted from this phone. None of them are in Apple Health.")
+        }
+    }
+
+    private var readingsSection: some View {
+        let shown = showAllReadings ? readings : Array(readings.prefix(12))
+        return VStack(alignment: .leading, spacing: 0) {
+            SectionLabel("Readings")
+            Hairline()
+            LazyVStack(spacing: 0) {
+                ForEach(shown) { m in
+                    Button { correcting = m } label: {
+                        HStack(spacing: Space.m) {
+                            Text(m.date.formatted(.dateTime.day().month(.abbreviated).year().hour().minute()))
+                                .font(.body)
+                                .foregroundStyle(.ink)
+                            if m.source == "csv" {
+                                Text("VitaDock").font(.footnote.weight(.medium)).foregroundStyle(.ink2)
+                            }
+                            Spacer(minLength: Space.s)
+                            Text(Units.weightString(m.weightKg))
+                                .font(.system(.body, design: .rounded, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(.ink)
+                            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(.ink3)
+                        }
+                        .frame(minHeight: 48)
+                        .overlay(alignment: .top) { Hairline() }
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(PressStyle())
+                    .accessibilityHint("Move this reading to someone else, or delete it")
+                }
+            }
+            if readings.count > shown.count {
+                Button("Show all \(readings.count)") { showAllReadings = true }
+                    .font(.system(.body, design: .rounded, weight: .semibold))
+                    .foregroundStyle(.crayon)
+                    .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                    .overlay(alignment: .top) { Hairline() }
+            }
+            Hairline()
+            Text("Tap a reading that isn't \(slot == myUserSlot ? "yours" : "theirs") to move it to someone else or delete it. The other phones in the household follow.")
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(.ink2)
+                .padding(.top, Space.s)
         }
     }
 
