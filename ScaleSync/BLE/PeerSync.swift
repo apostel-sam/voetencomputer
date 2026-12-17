@@ -30,6 +30,10 @@
 //  travel; guests and unassigned weigh-ins stay on the phone that has them.
 //  Each phone still writes only its own person to Apple Health.
 //
+//  Corrections travel too: a reading deleted or moved to someone else on
+//  one phone is deleted or moved on the others, and stays that way when it
+//  comes round again (see Corrections.swift).
+//
 
 import Foundation
 import Combine
@@ -59,6 +63,9 @@ nonisolated struct PeerMessage: Codable {
     /// The sender's names for the scale's profiles.
     var names: [String: String]?
     var readings: [PeerReading] = []
+    /// Decisions about readings (minute → whose, or deleted). Older builds
+    /// don't send it and ignore it.
+    var fixes: [String: Corrections.Entry]?
 }
 
 final class PeerSync: NSObject, ObservableObject {
@@ -66,6 +73,15 @@ final class PeerSync: NSObject, ObservableObject {
     /// The household code, nil while this phone isn't linked.
     @Published private(set) var code: String?
     @Published private(set) var lastExchange: Date?
+
+    enum Activity: Equatable { case idle, looking, exchanging }
+
+    /// What this phone is doing about the others right now, for Household.
+    @Published private(set) var activity: Activity = .idle
+    /// Why the last attempt didn't finish, until one does.
+    @Published private(set) var problem: String?
+    /// Readings the last finished exchange brought to this phone.
+    @Published private(set) var lastReceived = 0
 
     var isLinked: Bool { code != nil }
 
@@ -90,6 +106,13 @@ final class PeerSync: NSObject, ObservableObject {
 
     /// After the first full exchange, only this much history travels.
     private static let window: TimeInterval = 60 * 86400
+    /// An exchange is given up when nothing moves for this long. Not a limit
+    /// on the whole exchange: the first one carries the entire history,
+    /// which can take well over a minute over Bluetooth.
+    private static let stallTimeout: TimeInterval = 15
+    /// How long "Looking for the other phone" may show before it says so.
+    private static let lookTimeout: TimeInterval = 30
+    private static let bluetoothOff = "Bluetooth is off."
     /// With nothing new to say, phones still compare notes this often.
     private static let idleInterval: TimeInterval = 6 * 3600
 
@@ -125,11 +148,13 @@ final class PeerSync: NSObject, ObservableObject {
         var phase = Phase.asking
         var outgoing: [Data] = []
         var incoming = Data()
+        var received = 0
         init(_ peripheral: CBPeripheral) { self.peripheral = peripheral }
     }
 
     private var session: Session?
     private var sessionTimeout: DispatchWorkItem?
+    private var lookTimeout: DispatchWorkItem?
 
     // MARK: Exchanges other phones run against this one
 
@@ -137,6 +162,7 @@ final class PeerSync: NSObject, ObservableObject {
         var incoming = Data()
         var outgoing: [Data] = []
         var current = Data()
+        var received = 0
     }
 
     private var visitors: [UUID: Visitor] = [:]
@@ -185,6 +211,10 @@ final class PeerSync: NSObject, ObservableObject {
         peripheralManager?.removeAllServices()
         servicePublished = false
         visitors.removeAll()
+        lookTimeout?.cancel()
+        activity = .idle
+        problem = nil
+        lastReceived = 0
         key = nil
         serviceUUID = nil
         code = nil
@@ -243,12 +273,30 @@ final class PeerSync: NSObject, ObservableObject {
         scan()
     }
 
+    /// Household › Other phones › Exchange now.
+    func exchangeNow() {
+        guard isLinked else { return }
+        eager = true
+        problem = nil
+        scan()
+    }
+
     /// (Re)start looking for housemates. A scan reports each phone once, so
     /// restarting is what makes a phone that was already nearby show up again.
     private func scan() {
         guard let central, central.state == .poweredOn, let serviceUUID, session == nil else { return }
         central.stopScan()
         central.scanForPeripherals(withServices: [serviceUUID])
+        guard eager else { return }
+        activity = .looking
+        lookTimeout?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.activity == .looking else { return }
+            self.activity = .idle
+            self.problem = "The other phone isn't answering. Open the app on it, with Bluetooth on, and keep the phones close."
+        }
+        lookTimeout = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.lookTimeout, execute: item)
     }
 
     private func publish(on manager: CBPeripheralManager) {
@@ -331,6 +379,13 @@ final class PeerSync: NSObject, ObservableObject {
             }
         }
         message.readings = readings
+        // Guests are this phone's own: to the others, a reading moved to a
+        // guest is simply no longer anybody's.
+        message.fixes = Corrections.all().reduce(into: [String: Corrections.Entry]()) { dict, item in
+            var entry = item.value
+            if Household.isGuest(entry.u) { entry.u = Corrections.deleted }
+            dict[String(item.key)] = entry
+        }
         let names = UserProfiles.decode(UserDefaults.standard.string(forKey: UserProfiles.defaultsKey) ?? "{}")
             .filter { !Household.isGuest($0.key) }
         message.names = names.reduce(into: [:]) { $0[String($1.key)] = $1.value }
@@ -338,12 +393,21 @@ final class PeerSync: NSObject, ObservableObject {
     }
 
     /// Store what another phone sent. Never overwrites: a reading this phone
-    /// already has only gains the parts it was missing.
-    private func merge(_ message: PeerMessage) {
+    /// already has only gains the parts it was missing. Corrections are the
+    /// exception: the newest decision about a reading wins. Returns how many
+    /// readings changed.
+    @discardableResult
+    private func merge(_ message: PeerMessage) -> Int {
         MainActor.assumeIsolated {
             let context = modelContainer.mainContext
             let firstGuest = Household.firstGuestSlot
             var changed = 0
+            for (minuteText, entry) in message.fixes ?? [:] {
+                guard let minute = Int(minuteText),
+                      entry.u == Corrections.deleted || (entry.u > 0 && entry.u < firstGuest),
+                      Corrections.adopt(minute: minute, entry: entry) else { continue }
+                if Readings.apply(minute: minute, entry: entry, context: context, health: health) { changed += 1 }
+            }
             if !message.readings.isEmpty {
                 let descriptor = FetchDescriptor<ScaleMeasurement>(
                     predicate: #Predicate { $0.userId > 0 && $0.userId < firstGuest })
@@ -351,7 +415,13 @@ final class PeerSync: NSObject, ObservableObject {
                     .reduce(into: [String: ScaleMeasurement]()) { $0[$1.key] = $1 }
                 for r in message.readings where r.u > 0 && r.u < firstGuest {
                     let date = Date(timeIntervalSince1970: r.t)
-                    let key = ScaleMeasurement.makeKey(date: date, userId: r.u)
+                    // Deleted or moved here: it doesn't come back as it was.
+                    var slot = r.u
+                    if let decided = Corrections.target(date: date, weightKg: r.w) {
+                        guard decided > 0, decided < firstGuest else { continue }
+                        slot = decided
+                    }
+                    let key = ScaleMeasurement.makeKey(date: date, userId: slot)
                     if let m = known[key] {
                         var touched = false
                         if m.weightKg <= 0, r.w > 0 {
@@ -371,7 +441,7 @@ final class PeerSync: NSObject, ObservableObject {
                             changed += 1
                         }
                     } else {
-                        let m = ScaleMeasurement(date: date, userId: r.u, weightKg: r.w,
+                        let m = ScaleMeasurement(date: date, userId: slot, weightKg: r.w,
                                                  fatPercent: r.f, waterPercent: r.a, musclePercent: r.m,
                                                  boneKg: r.b, kcal: r.k,
                                                  source: r.s == "csv" ? "csv" : "scale")
@@ -401,14 +471,19 @@ final class PeerSync: NSObject, ObservableObject {
 
             if let covers = message.covers, covers <= 0 { fullDone = true }
             if changed > 0 { onReceived?() }
+            return changed
         }
     }
 
-    private func noteExchange() {
+    private func noteExchange(received: Int) {
         let now = Date()
         lastExchange = now
         UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Keys.lastExchange)
         eager = false
+        lastReceived = received
+        problem = nil
+        activity = .idle
+        lookTimeout?.cancel()
     }
 
     // MARK: - Central side
@@ -416,15 +491,25 @@ final class PeerSync: NSObject, ObservableObject {
     private func begin(with peripheral: CBPeripheral) {
         guard let central else { return }
         central.stopScan()
+        lookTimeout?.cancel()
+        activity = .exchanging
         let session = Session(peripheral)
         self.session = session
         peripheral.delegate = self
         central.connect(peripheral)
+        progressed()
+    }
+
+    /// Something arrived or went out: push the stall timeout back. A fixed
+    /// limit on the whole exchange cut off every first exchange of a long
+    /// history, which then started over and was cut off again.
+    private func progressed() {
+        sessionTimeout?.cancel()
         let timeout = DispatchWorkItem { [weak self] in
             self?.endSession(completed: false, retry: true)
         }
         sessionTimeout = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: timeout)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.stallTimeout, execute: timeout)
     }
 
     private func endSession(completed: Bool, retry: Bool) {
@@ -434,18 +519,24 @@ final class PeerSync: NSObject, ObservableObject {
         self.session = nil
         central?.cancelPeripheralConnection(session.peripheral)
         if completed {
-            noteExchange()
+            noteExchange(received: session.received)
             // Keep listening, so the phones find each other again later.
             scan()
-        } else if retry {
-            // The other phone walked off, or was busy. Look again shortly.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.scan() }
+        } else {
+            activity = .idle
+            problem = retry
+                ? "Found the other phone, but the exchange broke off. Trying again; keep the phones close."
+                : "Found a phone with a different household code. Check the code on both phones."
+            if retry {
+                // The other phone walked off, or was busy. Look again shortly.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [weak self] in self?.scan() }
+            }
         }
     }
 
     private func send(_ message: PeerMessage, in session: Session) {
         guard let sealed = seal(message) else {
-            endSession(completed: false, retry: false)
+            endSession(completed: false, retry: true)
             return
         }
         // One ATT packet per frame; the flag byte takes one.
@@ -466,9 +557,15 @@ extension PeerSync: CBCentralManagerDelegate {
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn {
+            if problem == Self.bluetoothOff { problem = nil }
             scan()
         } else {
-            endSession(completed: false, retry: false)
+            sessionTimeout?.cancel()
+            sessionTimeout = nil
+            session = nil
+            lookTimeout?.cancel()
+            activity = .idle
+            if central.state == .poweredOff { problem = Self.bluetoothOff }
         }
     }
 
@@ -533,6 +630,7 @@ extension PeerSync: CBPeripheralDelegate {
             endSession(completed: false, retry: true)
             return
         }
+        progressed()
         if !session.outgoing.isEmpty {
             writeNext(in: session)
             return
@@ -558,6 +656,7 @@ extension PeerSync: CBPeripheralDelegate {
             endSession(completed: false, retry: true)
             return
         }
+        progressed()
         session.incoming.append(contentsOf: frame.dropFirst())
         guard flags & Self.lastFlag != 0 else {
             peripheral.readValue(for: characteristic)
@@ -568,7 +667,7 @@ extension PeerSync: CBPeripheralDelegate {
             endSession(completed: false, retry: false)
             return
         }
-        merge(theirs)
+        session.received = merge(theirs)
         session.incoming = Data()
         session.phase = .pushing
         send(message(want: nil, covering: theirs.want ?? myWant), in: session)
@@ -617,7 +716,7 @@ extension PeerSync: CBPeripheralManagerDelegate {
             visitor.incoming.append(contentsOf: frame.dropFirst())
             if flags & Self.lastFlag != 0 {
                 if let theirs = open(visitor.incoming) {
-                    merge(theirs)
+                    visitor.received += merge(theirs)
                     if let want = theirs.want {
                         // They asked: lay out the answer for them to read.
                         let room = request.central.maximumUpdateValueLength - 2
@@ -627,7 +726,8 @@ extension PeerSync: CBPeripheralManagerDelegate {
                     } else {
                         // Their closing message: the exchange is complete.
                         visitor.outgoing = []
-                        noteExchange()
+                        noteExchange(received: visitor.received)
+                        visitor.received = 0
                     }
                 }
                 visitor.incoming = Data()

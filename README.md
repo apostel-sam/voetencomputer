@@ -37,7 +37,9 @@ Every push and pull request is built by [CI](.github/workflows/ci.yml).
 4. In **Household**, open the person with the profile number the scale assigned you (P1–P8) and tap **Make it mine**, so housemates' readings stay out of your screen and Apple Health. Give everyone a name, and enter your **height** to get BMI. With your **sex** as well (taken from Apple Health when it's set there), Body splits BMI into a fat mass index and a fat-free mass index, and shows the healthy band for the first. A weigh-in nobody matches can be kept as a **guest**; guests never go to Apple Health.
 5. Optional: export your history from VitaDock (app → profile → export, or [VitaDock Online](https://cloud.vitadock.com) → Export data) and use **Household → shake the phone → Import VitaDock CSV export** to backfill.
 
-6. Two phones on one scale? The scale talks to whichever phone answers first, so a weigh-in sometimes lands on the wrong one. In **Household → Other phones**, start a household on one phone and type its code on the other. From then on the phones pass each other's readings on over Bluetooth whenever they're near each other (see [Two phones, one scale](#two-phones-one-scale)).
+6. A reading on the wrong person (the cat stepped on and the scale put it on your profile)? Tap the number on **Now**, or open the person in **Household** and tap the reading: move it to someone else or a guest, or delete it. The decision is remembered, so the scale's next re-send and the other linked phones follow it, and it comes out of Apple Health. A weigh-in that's far from a profile's usual weight is no longer put on that profile in the first place; the app asks who it was.
+
+7. Two phones on one scale? The scale talks to whichever phone answers first, so a weigh-in sometimes lands on the wrong one. In **Household → Other phones**, start a household on one phone and type its code on the other. From then on the phones pass each other's readings on over Bluetooth whenever they're near each other (see [Two phones, one scale](#two-phones-one-scale)).
 
 After the first pairing you shouldn't need to open the app at all: iOS relaunches it in the background when the scale wakes up. (iOS can be lazy about this right after a reboot — opening the app once re-arms it.)
 
@@ -58,7 +60,8 @@ There is no server. Linked phones talk to each other directly over Bluetooth LE 
 - The 12-character household code is the only secret. Both phones derive a private Bluetooth service from it (so they only ever find each other) and an encryption key (ChaCha20-Poly1305) that seals everything they exchange.
 - Every linked phone advertises that service, also from the background, and looks for it when it has something new: after a weigh-in, and when the app is opened. An exchange takes a second or two and carries the readings of the scale's profiles (P1–P8) both ways; guests stay on the phone that added them.
 - Each phone still writes only its own person to Apple Health. Whether you *see* the others' numbers stays the **Show everyone's numbers** switch.
-- It works with both apps in the background, but iOS decides how eagerly. If a reading hasn't come over, opening the app on either phone near the other one brings it.
+- It works with both apps in the background, but iOS decides how eagerly. If a reading hasn't come over, open the app on both phones near each other and tap **Household → Other phones → Exchange now**. That row says when the phones last exchanged and how many readings came over, or why the last attempt didn't finish.
+- Moving or deleting a reading travels too, so a correction on one phone is a correction on all of them.
 
 ## Privacy
 

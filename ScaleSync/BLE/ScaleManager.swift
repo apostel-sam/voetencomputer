@@ -311,11 +311,42 @@ final class ScaleManager: NSObject, ObservableObject {
         markSeen(.diy)
     }
 
+    /// Weigh-ins this connection placed somewhere other than the profile the
+    /// scale named (minute → slot, 0 for nobody), so the body composition
+    /// that the scale sends separately follows its weight.
+    private var redirectedThisSession: [Int: Int] = [:]
+
     /// Store a weight, falling back to matching by weight when the scale
-    /// itself didn't recognise who was standing on it.
+    /// itself didn't recognise who was standing on it, or named someone the
+    /// weight can't belong to.
     private func recordWeight(_ weightKg: Double, date: Date, scaleUserId: Int?) {
+        // Someone already said whose this is, or that it was nobody's: the
+        // scale re-sends everything it stores, so this is how a deleted or
+        // moved reading stays that way.
+        if let decided = Corrections.target(date: date, weightKg: weightKg) {
+            if decided == Corrections.deleted {
+                appendLog("   deleted in the app earlier — ignored")
+                return
+            }
+            if decided != scaleUserId { redirectedThisSession[Corrections.minute(date)] = decided }
+            upsert(date: date, userId: decided) { m in
+                m.weightKg = weightKg
+            } create: {
+                ScaleMeasurement(date: date, userId: decided, weightKg: weightKg)
+            }
+            return
+        }
+
         var slot = scaleUserId
-        if scaleUserId == nil {
+        if let named = scaleUserId,
+           let usual = typicalWeight(slot: named, near: date),
+           !Readings.plausible(weightKg, usual: usual) {
+            // The scale's own recognition is loose: a cat or a child can land
+            // on a grown-up's profile. Treat it as unrecognised instead.
+            appendLog("   scale said profile \(named), but \(String(format: "%.1f", weightKg)) kg is far from their usual \(String(format: "%.1f", usual)) kg — treating it as unrecognised")
+            slot = nil
+        }
+        if slot == nil {
             let match = ProfileMatcher.match(weightKg: weightKg, lastWeights: lastWeightPerProfile())
             if let match {
                 appendLog("   scale recognised no one — matched to profile \(match) by weight")
@@ -324,6 +355,10 @@ final class ScaleManager: NSObject, ObservableObject {
             }
             unrecognizedThisSession.append(UnrecognizedWeighIn(weightKg: weightKg, slot: match, date: date))
             slot = match
+            if let named = scaleUserId {
+                redirectedThisSession[Corrections.minute(date)] = match ?? 0
+                moveEarlierCopy(date: date, from: named, to: match ?? 0)
+            }
         }
         let userId = slot ?? 0
         upsert(date: date, userId: userId) { m in
@@ -333,18 +368,57 @@ final class ScaleManager: NSObject, ObservableObject {
         }
     }
 
-    /// Most recent stored weight for each profile, guests included, so a
-    /// returning guest lands on their own profile again.
+    /// An earlier connection stored this weigh-in under the profile the
+    /// scale named (before this check existed): take it off there, and out
+    /// of that person's Apple Health, rather than keep two copies.
+    private func moveEarlierCopy(date: Date, from named: Int, to slot: Int) {
+        MainActor.assumeIsolated {
+            let context = modelContainer.mainContext
+            let key = ScaleMeasurement.makeKey(date: date, userId: named)
+            guard let stale = (try? context.fetch(FetchDescriptor<ScaleMeasurement>(
+                predicate: #Predicate { $0.key == key })))?.first else { return }
+            appendLog("   moved the copy stored earlier under profile \(named)")
+            Readings.move(stale, to: slot, context: context, health: health, remember: false)
+        }
+    }
+
+    private static func median(_ values: [Double]) -> Double? {
+        guard !values.isEmpty else { return nil }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
+    }
+
+    /// What this profile usually weighed around `date`: the median of the
+    /// five readings nearest in time, within four months. The median, so one
+    /// stray reading (the cat) can't pass for the person. Nil without history.
+    private func typicalWeight(slot: Int, near date: Date) -> Double? {
+        MainActor.assumeIsolated {
+            let from = date.addingTimeInterval(-120 * 86400)
+            let to = date.addingTimeInterval(120 * 86400)
+            let ownKey = ScaleMeasurement.makeKey(date: date, userId: slot)
+            let descriptor = FetchDescriptor<ScaleMeasurement>(
+                predicate: #Predicate { $0.userId == slot && $0.date >= from && $0.date <= to })
+            let rows = ((try? modelContainer.mainContext.fetch(descriptor)) ?? [])
+                .filter { $0.weightKg > 0 && $0.key != ownKey }
+            let nearest = rows.sorted { abs($0.date.timeIntervalSince(date)) < abs($1.date.timeIntervalSince(date)) }
+            return Self.median(nearest.prefix(5).map(\.weightKg))
+        }
+    }
+
+    /// Each profile's usual weight lately (the median of its last five
+    /// readings), guests included, so a returning guest lands on their own
+    /// profile again and one stray reading doesn't attract the next.
     private func lastWeightPerProfile() -> [Int: Double] {
         MainActor.assumeIsolated {
             let descriptor = FetchDescriptor<ScaleMeasurement>(
                 predicate: #Predicate { $0.userId > 0 && $0.weightKg > 0 },
                 sortBy: [SortDescriptor(\.date, order: .reverse)])
-            var latest: [Int: Double] = [:]
-            for m in (try? modelContainer.mainContext.fetch(descriptor)) ?? [] where latest[m.userId] == nil {
-                latest[m.userId] = m.weightKg
+            var recent: [Int: [Double]] = [:]
+            for m in (try? modelContainer.mainContext.fetch(descriptor)) ?? [] where recent[m.userId, default: []].count < 5 {
+                recent[m.userId, default: []].append(m.weightKg)
             }
-            return latest
+            return recent.compactMapValues(Self.median)
         }
     }
 
@@ -448,7 +522,16 @@ final class ScaleManager: NSObject, ObservableObject {
             return
         }
         appendLog("← body comp fat \(p.fatPercent)% water \(p.waterPercent)% muscle \(p.musclePercent)%")
-        upsert(date: p.date, userId: p.userId ?? 0) { m in
+        // Follow the weight: a decision made in the app, or this session's
+        // redirect of a weigh-in the scale put on the wrong profile.
+        var userId = p.userId ?? 0
+        if let decided = Corrections.target(date: p.date, weightKg: nil) {
+            if decided == Corrections.deleted { return }
+            userId = decided
+        } else if let redirected = redirectedThisSession[Corrections.minute(p.date)] {
+            userId = redirected
+        }
+        upsert(date: p.date, userId: userId) { m in
             m.fatPercent = p.fatPercent
             m.waterPercent = p.waterPercent
             m.musclePercent = p.musclePercent
@@ -457,7 +540,7 @@ final class ScaleManager: NSObject, ObservableObject {
         } create: {
             // Composition without a weight packet yet — store with weight 0;
             // the weight packet for the same minute will fill it in.
-            let m = ScaleMeasurement(date: p.date, userId: p.userId ?? 0, weightKg: 0)
+            let m = ScaleMeasurement(date: p.date, userId: userId, weightKg: 0)
             m.fatPercent = p.fatPercent
             m.waterPercent = p.waterPercent
             m.musclePercent = p.musclePercent
@@ -602,6 +685,7 @@ extension ScaleManager: CBCentralManagerDelegate {
         syncWorkItem = nil
         commandCharacteristic = nil
         sessionStarted = false
+        redirectedThisSession.removeAll()
         if newReadingsThisSession > 0 || !unrecognizedThisSession.isEmpty { markSeen(.medisana) }
         reportSession()
         if case .syncing = status { status = .done(Date()) }
