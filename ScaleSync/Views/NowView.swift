@@ -3,8 +3,9 @@
 //  ScaleSync
 //
 //  The receipt you glance at after stepping off: did it land, and where is it
-//  heading. When it was, feet, the weight, one sentence about the trend with
-//  its line, the composition bar, and a line about the rest of the household.
+//  heading. Feet, the weight with how long ago it was, one sentence about the
+//  trend with its line, the composition bar, and a line about the rest of the
+//  household, all resting on the tab bar with the room left above them.
 //  Nothing is said about Bluetooth or Apple Health unless something is wrong.
 //
 //  The signature, "Footprints" (DIRECTION.md › The signature): when a new
@@ -159,15 +160,6 @@ struct NowView: View {
         }
     }
 
-    /// When the reading was taken: "Monday 08:38", or the date once the
-    /// weekday alone would be ambiguous.
-    private func when(_ date: Date) -> String {
-        let recent = date > Date.now.addingTimeInterval(-6 * 86400)
-        return recent
-            ? date.formatted(.dateTime.weekday(.wide).hour().minute())
-            : date.formatted(.dateTime.day().month(.wide).hour().minute())
-    }
-
     /// The trend over the last two weeks; day-to-day change only until there
     /// is enough history for one.
     private func trendSentence(_ m: ScaleMeasurement) -> String? {
@@ -182,19 +174,12 @@ struct NowView: View {
             let compact = geo.size.height < 640
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
-                    let bluetoothOff = scaleManager.status == .bluetoothOff
-                    if !compact || bluetoothOff {
-                        Text(bluetoothOff ? "\(when(m.date)) · Bluetooth is off" : when(m.date))
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.ink2)
-                            .padding(.top, Space.l)
-                    }
                     feet
                         .frame(height: compact ? 120 : 196)
                         .padding(.leading, compact ? 104 : 86)
-                        .padding(.top, compact ? Space.s : Space.xxl)
+                        .padding(.top, compact ? Space.s : Space.xl)
                         .padding(.bottom, compact ? Space.m : Space.l)
-                    hero(m)
+                    heroRow(m)
                     if let sentence = trendSentence(m) {
                         HStack(alignment: .center, spacing: Space.m) {
                             Text(sentence).font(.say)
@@ -208,7 +193,7 @@ struct NowView: View {
                     if let usual = doubtful(m) {
                         doubtRow(m, usual: usual).padding(.top, Space.l)
                     }
-                    healthProblem(m)
+                    problems(m)
                     if let comp = latestComposition, let c = Composition(comp) {
                         compositionLink(comp, c, latest: m)
                             .padding(.top, Space.xl + 4)
@@ -223,7 +208,8 @@ struct NowView: View {
                 }
                 .padding(.horizontal, Space.margin)
                 .padding(.bottom, Space.xl)
-                .frame(minHeight: geo.size.height, alignment: .top)
+                // Short content rests on the tab bar; the room goes above the feet.
+                .frame(minHeight: geo.size.height, alignment: .bottom)
             }
             .scrollBounceBehavior(.basedOnSize)
         }
@@ -241,19 +227,51 @@ struct NowView: View {
         }
     }
 
+    /// The weight, and how long ago it was on its baseline to the right; under
+    /// the weight when a long number leaves no room beside it.
+    private func heroRow(_ m: ScaleMeasurement) -> some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let ago = Text(Say.ago(m.date, relativeTo: context.date))
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.ink2)
+                .lineLimit(1)
+                .opacity(beat == .settled || isLocked ? 1 : 0)
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .lastTextBaseline, spacing: 0) {
+                    hero(m)
+                    Spacer(minLength: Space.m)
+                    ago
+                }
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    hero(m)
+                    ago
+                }
+            }
+        }
+    }
+
+    /// The hero's tight tracking, left off the last character: SwiftUI also
+    /// takes it from after the last glyph, which clips that glyph's right edge.
+    private func heroDigits(_ string: String) -> Text {
+        var text = AttributedString(string)
+        if let last = text.characters.indices.last {
+            text[text.startIndex..<last].tracking = -4
+        }
+        return Text(text)
+    }
+
     private func hero(_ m: ScaleMeasurement) -> some View {
         let parts = Say.weightParts(m.weightKg)
-        return HStack(alignment: .lastTextBaseline, spacing: 6) {
+        return HStack(alignment: .lastTextBaseline, spacing: 4) {
             switch beat {
             case .hunting(let digits):
                 SevenSegment(text: digits, height: 84)
                     .padding(.bottom, 4)
             case .pressing:
-                Text("––,–").font(.hero).tracking(-4).foregroundStyle(.ink3)
+                heroDigits("––,–").font(.hero).foregroundStyle(.ink3)
             default:
-                Text(parts.number)
+                heroDigits(parts.number)
                     .font(.hero)
-                    .tracking(-4)
                     .contentTransition(.numericText())
             }
             Text(parts.unit)
@@ -272,9 +290,15 @@ struct NowView: View {
         .accessibilityHint("Move this reading to someone else, or delete it")
     }
 
-    /// Silent when the reading is in Apple Health. A fresh reading gets a
-    /// moment to arrive before anything is said about it.
-    @ViewBuilder private func healthProblem(_ m: ScaleMeasurement) -> some View {
+    /// Silent when Bluetooth is on and the reading is in Apple Health. A fresh
+    /// reading gets a moment to arrive before anything is said about it.
+    @ViewBuilder private func problems(_ m: ScaleMeasurement) -> some View {
+        if scaleManager.status == .bluetoothOff {
+            Text("Bluetooth is off: new weigh-ins wait on the scale.")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.ink2)
+                .padding(.top, Space.s)
+        }
         if !health.authorized {
             Text("Not in Apple Health: allow it in Household.")
                 .font(.subheadline.weight(.medium))

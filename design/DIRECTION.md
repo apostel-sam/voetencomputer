@@ -263,7 +263,8 @@ Recognition-help sheet (the SET steps; copy kept as is), profile names editor, V
 Living with the build changed a few decisions above. Where this section and the text above disagree, this section is what the app does.
 
 - **Say nothing when it worked.** The "In Apple Health" tick on Now and the "Health" marks on Body are gone, and so is the tick's beat in Footprints (the `.success` haptic stays). Apple Health and Bluetooth are only mentioned when something is wrong: "This reading hasn't reached Apple Health yet.", "Bluetooth is off". The drawn tick remains for settings ("Connected", the chosen scale clock).
-- **No toolbar on Now.** The person capsule suggested switching that doesn't exist, and "Synced 07:12" repeated the date line. The date line is the only header.
+- **No toolbar on Now.** The person capsule suggested switching that doesn't exist, and "Synced 07:12" repeated the date line.
+- **Now rests on the tab bar.** The receipt sits at the bottom of the screen and the room left over goes above the feet, so it never scrolls on a phone. The date line is gone: how long ago the reading was ("just now", "3 hours ago", "yesterday", "2 days ago") sits on the hero's baseline to its right, and under it when the number is too wide. "Bluetooth is off" became a line of its own under the sentence.
 - **The sentence is the trend.** "Down 0,6 kg in the last two weeks." (the latest week's average against the week two weeks before), with the sparkline beside it. Day-to-day change is only the fallback until there are three weeks of readings. The notification says the same sentence.
 - **Names, not P-numbers, outside Household.** Body shows nothing for your own reading and the name for someone else's.
 - **Charts answer to the finger.** Slide along a chart to read any day's value and date. The bottom axis switches to years when the line spans more than a couple of them.
