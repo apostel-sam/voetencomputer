@@ -61,6 +61,23 @@ enum Say {
         }
     }
 
+    /// How long ago a reading was: "just now", "20 minutes ago", "3 hours ago",
+    /// "yesterday", "2 days ago", then the date.
+    static func ago(_ date: Date, relativeTo now: Date) -> String {
+        let seconds = max(0, now.timeIntervalSince(date))
+        if seconds < 5 * 60 { return "just now" }
+        if seconds < 3600 { return "\(Int(seconds / 60)) minutes ago" }
+        let cal = Calendar.current
+        if cal.isDate(date, inSameDayAs: now) {
+            let hours = Int(seconds / 3600)
+            return hours == 1 ? "an hour ago" : "\(hours) hours ago"
+        }
+        let days = cal.dateComponents([.day], from: cal.startOfDay(for: date), to: cal.startOfDay(for: now)).day ?? 99
+        if days == 1 { return "yesterday" }
+        if days < 7 { return "\(days) days ago" }
+        return date.formatted(.dateTime.day().month(.wide))
+    }
+
     /// "earlier today", "yesterday", "Thursday", "12 October".
     static func dayReference(_ date: Date, relativeTo reference: Date) -> String {
         let cal = Calendar.current
